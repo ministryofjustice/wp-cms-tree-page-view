@@ -1555,7 +1555,7 @@ function cms_tpv_print_childs($pageID, $view = "all", $arrOpenChilds = null, $po
 					"rel": "<?php echo $rel ?>",
 					"childCount": <?php echo ( !empty( $arrChildPages ) ) ? sizeof( $arrChildPages ) : 0 ; ?>,
 					"permalink": "<?php echo htmlspecialchars_decode(get_permalink($onePage->ID)) ?>",
-					"editlink": "<?php echo htmlspecialchars_decode($editLink) ?>",
+					"editlink": "<?php echo htmlspecialchars_decode($editLink ?? '') ?>",
 					"modified_time": "<?php echo $post_modified_time ?>",
 					"modified_author": "<?php echo $post_author ?>",
 					"columns": <?php echo $str_columns ?>,
@@ -1693,6 +1693,77 @@ function cms_tpv_get_childs() {
 	exit;
 }
 
+/**
+ * Fix duplicate menu_order values among children of a parent.
+ *
+ * Preserves gaps in menu_order values - only bumps duplicates up by the minimum
+ * amount needed to eliminate collisions. For example:
+ *   0, 10, 20, 30, 30, 40, 50 → 0, 10, 20, 30, 31, 40, 50
+ *   0, 10, 20, 30, 30, 31, 50 → 0, 10, 20, 30, 31, 32, 50
+ *
+ * Only runs if duplicate menu_order values are detected among siblings.
+ * This is a self-healing mechanism that fixes historical data inconsistencies
+ * caused by bugs in earlier versions of the move logic.
+ *
+ * @since 1.6.9
+ * @param string $post_type  The post type to filter by
+ * @param int    $parent_id  The parent post ID (0 for top-level)
+ * @return bool True if normalization was performed, false if not needed
+ */
+function cms_tpv_normalize_sibling_menu_order($post_type, $parent_id) {
+	global $wpdb;
+
+	// Get all menu_order values for siblings (excluding trash)
+	$sibling_orders = $wpdb->get_col($wpdb->prepare(
+		"SELECT menu_order FROM {$wpdb->posts}
+		 WHERE post_type = %s AND post_parent = %d AND post_status != 'trash'",
+		$post_type,
+		$parent_id
+	));
+
+	// Check for duplicates by comparing count vs unique count
+	if (count($sibling_orders) === count(array_unique($sibling_orders))) {
+		// No duplicates - nothing to do
+		return false;
+	}
+
+	// Get siblings with ID and menu_order, ordered by menu_order then title as tiebreaker
+	$siblings = $wpdb->get_results($wpdb->prepare(
+		"SELECT ID, menu_order FROM {$wpdb->posts}
+		 WHERE post_type = %s AND post_parent = %d AND post_status != 'trash'
+		 ORDER BY menu_order ASC, post_title ASC",
+		$post_type,
+		$parent_id
+	));
+
+	// Fix duplicates while preserving gaps in menu_order values.
+	// Algorithm: track the minimum allowed value; if a sibling's menu_order
+	// is below that minimum, bump it up. Otherwise, keep it and advance minimum.
+	$min_allowed = 0;
+
+	foreach ($siblings as $sibling) {
+		$current = (int) $sibling->menu_order;
+
+		if ($current < $min_allowed) {
+			// Collision - this value is already taken, bump it up
+			$wpdb->update(
+				$wpdb->posts,
+				array('menu_order' => $min_allowed),
+				array('ID' => $sibling->ID),
+				array('%d'),
+				array('%d')
+			);
+			clean_post_cache($sibling->ID);
+			$min_allowed++;
+		} else {
+			// No collision - keep current value, set minimum for next sibling
+			$min_allowed = $current + 1;
+		}
+	}
+
+	return true;
+}
+
 // AJAX: perform move of article
 function cms_tpv_move_page() {
 	/*
@@ -1735,6 +1806,35 @@ function cms_tpv_move_page() {
 			exit;
 		}
 
+		// ===================================================================================
+		// Self-healing: Fix duplicate menu_order values before moving
+		// 
+		// Earlier versions of this plugin had bugs that could create duplicate menu_order
+		// values among siblings. This detects and fixes such duplicates before the move,
+		// ensuring the move logic operates on clean data.
+		// 
+		// @since 1.6.9
+		// ===================================================================================
+		$target_parent_id = ($type === 'inside') ? $post_ref_node->ID : $post_ref_node->post_parent;
+		if (cms_tpv_normalize_sibling_menu_order($post_ref_node->post_type, $target_parent_id)) {
+			// Re-fetch posts since menu_order values may have changed
+			$post_node = get_post($node_id);
+			$post_ref_node = get_post($ref_node_id);
+		}
+
+		// ===================================================================================
+		// ACTION: cms_tree_page_view_before_move
+		// 
+		// Fires BEFORE a page is moved, after validation passes and sibling normalization.
+		// 
+		// @param WP_Post &$post_node      The post being moved (passed by reference)
+		// @param WP_Post &$post_ref_node  The reference post (passed by reference)
+		// @param string  $type            Move type: 'before', 'after', or 'inside'
+		// 
+		// @since 1.6.9
+		// ===================================================================================
+		do_action_ref_array('cms_tree_page_view_before_move', array(&$post_node, &$post_ref_node, $type));
+
 		if ( "inside" == $type ) {
 
 			// post_node is moved inside ref_post_node
@@ -1752,19 +1852,41 @@ function cms_tpv_move_page() {
 
 		} elseif ( "before" == $type ) {
 
-			// post_node is placed before ref_post_node
-			// update menu_order of all pages with a menu order more than or equal ref_node_post and with the same parent as ref_node_post
-			// we do this so there will be room for our page if it's the first page
-			// so: no move of individial posts yet
-			$wpdb->query( $wpdb->prepare( "UPDATE $wpdb->posts SET menu_order = menu_order+1 WHERE post_type = %s AND post_parent = %d", $post_ref_node->post_type, $post_ref_node->post_parent ) );
+			// ===================================================================================
+			// FIX: "before" case - Moving post_node to appear before ref_post_node
+			// 
+			// BUGS FIXED:
+			// 1. Original SQL2 was missing post_parent filter, causing it to increment menu_order
+			//    for ALL pages site-wide with menu_order >= threshold, not just siblings.
+			// 2. Original code used $post_ref_node->menu_order after running UPDATE queries,
+			//    but this PHP variable still held the STALE value from before the UPDATEs.
+			//
+			// CORRECT LOGIC:
+			// - Save ref node's menu_order BEFORE any updates (this is where we want to place the moved page)
+			// - Increment menu_order for ref node and all siblings that come after it (same parent only)
+			// - Set moved page's menu_order to the saved value (now available since ref was bumped up)
+			// ===================================================================================
 
-			// update menu order with +1 for all pages below ref_node, this should fix the problem with "unmovable" pages because of
-			// multiple pages with the same menu order (...which is not the fault of this plugin!)
-			$wpdb->query( $wpdb->prepare( "UPDATE $wpdb->posts SET menu_order = menu_order+1 WHERE post_type = %s AND menu_order >= %d", $post_ref_node->post_type, $post_ref_node->menu_order+1) );
+			// Save the target menu_order BEFORE any updates - this is where we want the moved page to go
+			$target_menu_order = $post_ref_node->menu_order;
 
+			// Increment menu_order for the ref node and all siblings with menu_order >= ref's menu_order
+			// This makes room for the moved page at the ref node's original position
+			// IMPORTANT: Must filter by post_parent to only affect siblings, not all pages site-wide
+			$wpdb->query( $wpdb->prepare( 
+				"UPDATE $wpdb->posts SET menu_order = menu_order + 1 
+				 WHERE post_type = %s 
+				 AND post_parent = %d 
+				 AND menu_order >= %d",
+				$post_ref_node->post_type, 
+				$post_ref_node->post_parent,
+				$target_menu_order
+			) );
+
+			// Place the moved page at the target position (ref node's original menu_order)
 			$post_to_save = array(
 				"ID" => $post_node->ID,
-				"menu_order" => $post_ref_node->menu_order,
+				"menu_order" => $target_menu_order,
 				"post_parent" => $post_ref_node->post_parent,
 				"post_type" => $post_ref_node->post_type
 			);
@@ -1774,18 +1896,35 @@ function cms_tpv_move_page() {
 
 		} elseif ( "after" == $type ) {
 
-			// post_node is placed after ref_post_node
+			// ===================================================================================
+			// FIX: "after" case - Moving post_node to appear after ref_post_node
+			//
+			// CORRECT LOGIC:
+			// - Save ref node's menu_order BEFORE any updates
+			// - Increment menu_order for all siblings AFTER ref node (menu_order > ref's, same parent)
+			// - Set moved page's menu_order to ref's menu_order + 1
+			// ===================================================================================
 
-			// update menu_order of all posts with the same parent ref_post_node and with a menu_order of the same as ref_post_node, but do not include ref_post_node
-			// +2 since multiple can have same menu order and we want our moved post to have a unique "spot"
-			$wpdb->query( $wpdb->prepare( "UPDATE $wpdb->posts SET menu_order = menu_order+2 WHERE post_type = %s AND post_parent = %d AND menu_order >= %d AND id <> %d ", $post_ref_node->post_type, $post_ref_node->post_parent, $post_ref_node->menu_order, $post_ref_node->ID ) );
+			// Save the ref node's menu_order BEFORE any updates
+			$ref_menu_order = $post_ref_node->menu_order;
 
-			// update menu_order of post_node to the same that ref_post_node_had+1
-			#$wpdb->query( $wpdb->prepare( "UPDATE $wpdb->posts SET menu_order = %d, post_parent = %d WHERE ID = %d", $post_ref_node->menu_order+1, $post_ref_node->post_parent, $post_node->ID ) );
+			// Increment menu_order for all siblings that come after the ref node
+			// Only affect pages with menu_order > ref's menu_order (not >= because ref stays in place)
+			// IMPORTANT: Must filter by post_parent to only affect siblings, not all pages site-wide
+			$wpdb->query( $wpdb->prepare( 
+				"UPDATE $wpdb->posts SET menu_order = menu_order + 1 
+				 WHERE post_type = %s 
+				 AND post_parent = %d 
+				 AND menu_order > %d",
+				$post_ref_node->post_type, 
+				$post_ref_node->post_parent,
+				$ref_menu_order
+			) );
 
+			// Place the moved page right after the ref node
 			$post_to_save = array(
 				"ID" => $post_node->ID,
-				"menu_order" => $post_ref_node->menu_order+1,
+				"menu_order" => $ref_menu_order + 1,
 				"post_parent" => $post_ref_node->post_parent,
 				"post_type" => $post_ref_node->post_type
 			);
