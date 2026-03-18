@@ -117,6 +117,14 @@ Now the tree with the pages will be visible both on the dashboard and in the men
 
 == Changelog ==
 
+= 1.6.9 (March 2026) =
+
+- Fixed drag and drop reordering bugs where pages could end up in wrong positions. The "before" and "after" move operations now work correctly.
+- Fixed a bug where moving a page affected menu_order for pages across the entire site instead of just siblings.
+- Added self-healing for duplicate menu_order values. When duplicates are detected among siblings, they are automatically fixed before the move. Gaps in numbering are preserved.
+- Added new action hook `cms_tree_page_view_before_move` that fires before a page move, after validation passes.
+- Added helper function `cms_tpv_normalize_sibling_menu_order()` for fixing duplicate menu_order values.
+
 = 1.6.8 (April 2023) =
 
 Refactor of changes made in 1.6.7 security release
